@@ -1325,9 +1325,29 @@ impl ClashApp {
             })
             .collect();
 
+        // 节点总数
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("共 {} 个节点", filtered.len()))
+                    .small()
+                    .color(theme::TEXT_SECONDARY),
+            );
+            if !search.is_empty() {
+                ui.label(
+                    RichText::new(format!("(筛选自 {})", proxies.len()))
+                        .small()
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
+        });
+
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
+
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, 32.0, filtered.len(), |ui, range| {
+            .show_rows(ui, 38.0, filtered.len(), |ui, range| {
                 for (i, entry) in filtered[range.clone()].iter().enumerate() {
                     let row_idx = range.start + i;
                     let is_active = Some(&entry.details.name) == global_name.as_ref();
@@ -1343,9 +1363,23 @@ impl ClashApp {
                     egui::Frame::NONE
                         .fill(bg)
                         .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                // 活跃指示竖线
+                                if is_active {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(3.0, 18.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        1.5,
+                                        theme::GREEN,
+                                    );
+                                    ui.add_space(4.0);
+                                }
+
                                 // 节点名称
                                 let name_color = if is_active {
                                     theme::GREEN
@@ -1358,12 +1392,27 @@ impl ClashApp {
                                         .strong(),
                                 );
 
-                                // 类型标签
-                                ui.label(
-                                    RichText::new(&entry.details.proxy_type)
-                                        .small()
-                                        .color(proxy_type_color(&entry.details.proxy_type)),
+                                // 类型药丸标签
+                                let type_color = proxy_type_color(&entry.details.proxy_type);
+                                let type_bg = Color32::from_rgba_premultiplied(
+                                    type_color.r(),
+                                    type_color.g(),
+                                    type_color.b(),
+                                    30,
                                 );
+                                egui::Frame::NONE
+                                    .fill(type_bg)
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                entry.details.proxy_type.to_uppercase(),
+                                            )
+                                            .small()
+                                            .color(type_color),
+                                        );
+                                    });
 
                                 // 服务器地址
                                 ui.label(
@@ -1375,15 +1424,32 @@ impl ClashApp {
                                     .color(theme::TEXT_SECONDARY),
                                 );
 
-                                // 右侧：延迟 + Set
+                                // 右侧：延迟条 + 延迟文字 + Set
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if !is_active && ui.small_button("Set").clicked() {
                                         self.set_proxy_global(entry.details.name.clone());
                                     }
-                                    let color = latency_color(entry.latency_ms);
+
+                                    let lat_color = latency_color(entry.latency_ms);
+
+                                    // 延迟文字
                                     ui.label(
-                                        RichText::new(&entry.latency_test_status).color(color),
+                                        RichText::new(&entry.latency_test_status)
+                                            .color(lat_color),
                                     );
+
+                                    // 延迟色点
+                                    if entry.latency_ms.is_some() {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            rect.center(),
+                                            4.0,
+                                            lat_color,
+                                        );
+                                    }
                                 });
                             });
                         });
