@@ -544,8 +544,27 @@ impl ClashApp {
                 };
 
                 // 验证是否为有效 YAML
-                serde_yaml::from_str::<serde_yaml::Value>(&content)
-                    .map_err(|e| format!("无效的配置格式: {}", e))?;
+                let mut yaml: serde_yaml::Value =
+                    serde_yaml::from_str(&content)
+                        .map_err(|e| format!("无效的配置格式: {}", e))?;
+
+                // 清理 default-nameserver：移除非纯 IPv4 的条目（如 "system"、IPv6 地址）
+                if let Some(dns) = yaml.get_mut("dns") {
+                    if let Some(ns) = dns.get_mut("default-nameserver") {
+                        if let Some(arr) = ns.as_sequence_mut() {
+                            arr.retain(|v| {
+                                if let Some(s) = v.as_str() {
+                                    s.parse::<std::net::Ipv4Addr>().is_ok()
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                    }
+                }
+
+                let content = serde_yaml::to_string(&yaml)
+                    .map_err(|e| format!("序列化配置失败: {}", e))?;
 
                 // 写入配置文件
                 fs::write(&config_path, &content)
@@ -953,7 +972,7 @@ impl ClashApp {
                     let bg = if row_idx % 2 == 0 {
                         Color32::TRANSPARENT
                     } else {
-                        Color32::from_rgba_premultiplied(128, 128, 128, 10)
+                        Color32::from_rgba_premultiplied(255, 255, 255, 6)
                     };
                     egui::Frame::NONE
                         .fill(bg)
@@ -968,6 +987,7 @@ impl ClashApp {
                                         .strong()
                                 } else {
                                     RichText::new(&entry.details.name)
+                                        .color(Color32::from_rgb(220, 220, 220))
                                 };
                                 ui.label(name_text);
 
@@ -985,7 +1005,7 @@ impl ClashApp {
                                         entry.details.server, entry.details.port
                                     ))
                                     .small()
-                                    .color(Color32::from_rgb(140, 140, 140)),
+                                    .color(Color32::from_rgb(170, 170, 170)),
                                 );
 
                                 ui.with_layout(
