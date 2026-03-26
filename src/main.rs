@@ -1,6 +1,6 @@
 use eframe::{App, Frame, egui};
 use egui::{Align, Color32, Layout, RichText, ScrollArea, Ui};
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::HashMap;
 use std::fs;
 use std::process::{Child, Command};
@@ -139,6 +139,7 @@ mod models {
         pub api_port: String,
         pub latency_test_url: String,
         pub latency_test_timeout_ms: u32,
+        pub subscribe_url: String,
     }
 
     impl Default for AppState {
@@ -155,6 +156,7 @@ mod models {
                 api_port: "9090".to_string(),
                 latency_test_url: "http://www.gstatic.com/generate_204".to_string(),
                 latency_test_timeout_ms: 5000,
+                subscribe_url: String::new(),
             }
         }
     }
@@ -163,8 +165,8 @@ mod models {
 use models::*;
 
 // --- 全局运行时 ---
-static TOKIO_RUNTIME: Lazy<Runtime> =
-    Lazy::new(|| Runtime::new().expect("Failed to create Tokio runtime"));
+static TOKIO_RUNTIME: LazyLock<Runtime> =
+    LazyLock::new(|| Runtime::new().expect("Failed to create Tokio runtime"));
 
 // --- 工具函数 ---
 fn extract_port_from_controller_string(controller_addr: &str) -> Option<String> {
@@ -174,6 +176,45 @@ fn extract_port_from_controller_string(controller_addr: &str) -> Option<String> 
         }
     }
     None
+}
+
+fn base64_decode(input: &str) -> Result<String, String> {
+    // 处理 URL-safe base64 和标准 base64，补齐 padding
+    let input = input.replace('-', "+").replace('_', "/");
+    let padded = match input.len() % 4 {
+        2 => format!("{}==", input),
+        3 => format!("{}=", input),
+        _ => input,
+    };
+
+    let mut bytes = Vec::new();
+    for chunk in padded.as_bytes().chunks(4) {
+        if chunk.len() < 4 {
+            break;
+        }
+        let vals: Result<Vec<u8>, _> = chunk.iter().map(|&c| b64_val(c)).collect();
+        let vals = vals?;
+        bytes.push((vals[0] << 2) | (vals[1] >> 4));
+        if chunk[2] != b'=' {
+            bytes.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if chunk[3] != b'=' {
+            bytes.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| "非 UTF-8".to_string())
+}
+
+fn b64_val(c: u8) -> Result<u8, String> {
+    match c {
+        b'A'..=b'Z' => Ok(c - b'A'),
+        b'a'..=b'z' => Ok(c - b'a' + 26),
+        b'0'..=b'9' => Ok(c - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        b'=' => Ok(0),
+        _ => Err("无效 base64 字符".to_string()),
+    }
 }
 
 // --- 核心应用逻辑 ---
@@ -191,6 +232,7 @@ struct ClashApp {
     all_proxies_for_ui: Arc<RwLock<Vec<ProxyConfigEntry>>>,
 
     api_port_for_monitor: Arc<RwLock<String>>,
+    shared_http_client: reqwest::Client,
     is_testing_all_proxies: Arc<Mutex<bool>>,
     _is_testing_latency: Arc<Mutex<bool>>,
 
@@ -200,6 +242,9 @@ struct ClashApp {
 
     latency_result_receiver: mpsc::Receiver<ProxyLatencyResult>,
     latency_result_sender: mpsc::Sender<ProxyLatencyResult>,
+
+    subscribe_status: Arc<RwLock<String>>,
+    is_importing: Arc<Mutex<bool>>,
 }
 
 impl ClashApp {
@@ -219,6 +264,11 @@ impl ClashApp {
 
         let (tx, rx) = mpsc::channel(100);
 
+        let shared_http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
         let mut app = Self {
             app_state,
             is_running: false,
@@ -229,6 +279,7 @@ impl ClashApp {
             dynamic_clash_info: dynamic_clash_info.clone(),
             all_proxies_for_ui: all_proxies_for_ui.clone(),
             api_port_for_monitor: api_port_for_monitor.clone(),
+            shared_http_client,
             is_testing_all_proxies: Arc::new(Mutex::new(false)),
             _is_testing_latency: Arc::new(Mutex::new(false)),
             all_proxies_test_status: "未开始".to_string(),
@@ -236,6 +287,8 @@ impl ClashApp {
             current_central_view: CentralView::AllProxies,
             latency_result_receiver: rx,
             latency_result_sender: tx,
+            subscribe_status: Arc::new(RwLock::new(String::new())),
+            is_importing: Arc::new(Mutex::new(false)),
         };
 
         app.load_config_from_file();
@@ -261,8 +314,10 @@ impl ClashApp {
                 }
 
                 let base_url = format!("http://127.0.0.1:{}", port);
-                Self::update_traffic(&client, &base_url, &monitor_stats).await;
-                Self::update_clash_info(&client, &base_url, &monitor_info).await;
+                tokio::join!(
+                    Self::update_traffic(&client, &base_url, &monitor_stats),
+                    Self::update_clash_info(&client, &base_url, &monitor_info),
+                );
             }
         });
 
@@ -395,8 +450,8 @@ impl ClashApp {
     fn load_config_from_file(&mut self) {
         match fs::read_to_string(&self.app_state.config_path) {
             Ok(content) => {
-                self.config_content = content.clone();
-                match serde_yaml::from_str::<ClashFullConfig>(&content) {
+                self.config_content = content;
+                match serde_yaml::from_str::<ClashFullConfig>(&self.config_content) {
                     Ok(parsed) => {
                         self.config_editor_status =
                             format!("加载成功 ({})", chrono::Local::now().format("%H:%M:%S"));
@@ -437,6 +492,92 @@ impl ClashApp {
         }
     }
 
+    fn import_from_url(&mut self) {
+        let url = self.app_state.subscribe_url.trim().to_string();
+        if url.is_empty() {
+            *self.subscribe_status.write().unwrap() = "URL 不能为空".to_string();
+            return;
+        }
+
+        {
+            let mut importing = self.is_importing.lock().unwrap();
+            if *importing {
+                return;
+            }
+            *importing = true;
+        }
+
+        *self.subscribe_status.write().unwrap() = "正在下载...".to_string();
+
+        let client = self.shared_http_client.clone();
+        let config_path = self.app_state.config_path.clone();
+        let status = self.subscribe_status.clone();
+        let is_importing = self.is_importing.clone();
+
+        TOKIO_RUNTIME.spawn(async move {
+            let result = async {
+                let resp = client
+                    .get(&url)
+                    .header("User-Agent", "clash")
+                    .send()
+                    .await
+                    .map_err(|e| format!("请求失败: {}", e))?;
+
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}", resp.status()));
+                }
+
+                let body = resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("读取响应失败: {}", e))?;
+
+                // 尝试 base64 解码（部分订阅源返回 base64）
+                let content = if let Ok(decoded) = base64_decode(&body.trim()) {
+                    if decoded.is_empty() || !decoded.is_ascii() {
+                        body
+                    } else {
+                        decoded
+                    }
+                } else {
+                    body
+                };
+
+                // 验证是否为有效 YAML
+                serde_yaml::from_str::<serde_yaml::Value>(&content)
+                    .map_err(|e| format!("无效的配置格式: {}", e))?;
+
+                // 写入配置文件
+                fs::write(&config_path, &content)
+                    .map_err(|e| format!("写入文件失败: {}", e))?;
+
+                Ok::<_, String>(())
+            }
+            .await;
+
+            let msg = match result {
+                Ok(()) => format!(
+                    "导入成功 ({})",
+                    chrono::Local::now().format("%H:%M:%S")
+                ),
+                Err(e) => format!("导入失败: {}", e),
+            };
+
+            *status.write().unwrap() = msg;
+            *is_importing.lock().unwrap() = false;
+        });
+    }
+
+    fn check_import_complete(&mut self) {
+        let status = self.subscribe_status.read().unwrap().clone();
+        if status.contains("导入成功") {
+            // 导入成功后自动重载配置
+            *self.subscribe_status.write().unwrap() =
+                format!("已导入并重载 ({})", chrono::Local::now().format("%H:%M:%S"));
+            self.load_config_from_file();
+        }
+    }
+
     fn test_all_proxies(&mut self) {
         let mut is_testing = self.is_testing_all_proxies.lock().unwrap();
         if *is_testing {
@@ -467,8 +608,8 @@ impl ClashApp {
             }
         }
 
-        let api_port = self.app_state.api_port.clone();
-        let test_url = self.app_state.latency_test_url.clone();
+        let api_port: Arc<str> = self.app_state.api_port.clone().into();
+        let test_url: Arc<str> = self.app_state.latency_test_url.clone().into();
         let timeout = self.app_state.latency_test_timeout_ms;
         let tx = self.latency_result_sender.clone();
 
@@ -543,25 +684,33 @@ impl ClashApp {
     }
 
     fn process_latency_results(&mut self) {
-        let mut count = 0;
         let max_per_frame = 20;
-        let mut need_sort = false;
+        let mut results = Vec::new();
+        let mut channel_closed = false;
 
-        while count < max_per_frame {
+        while results.len() < max_per_frame {
             match self.latency_result_receiver.try_recv() {
-                Ok(res) => {
-                    let mut list = self.all_proxies_for_ui.write().unwrap();
-                    if let Some(p) = list.iter_mut().find(|p| p.details.name == res.proxy_name) {
-                        p.latency_ms = res.latency_ms;
-                        p.latency_test_status = res.status_message;
-                        need_sort = self.proxy_sort_by == ProxySortBy::Latency;
-                    }
-                    count += 1;
-                }
+                Ok(res) => results.push(res),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(_) => {
-                    *self.is_testing_all_proxies.lock().unwrap() = false;
+                    channel_closed = true;
                     break;
+                }
+            }
+        }
+
+        if channel_closed {
+            *self.is_testing_all_proxies.lock().unwrap() = false;
+        }
+
+        let mut need_sort = false;
+        if !results.is_empty() {
+            let mut list = self.all_proxies_for_ui.write().unwrap();
+            for res in results {
+                if let Some(p) = list.iter_mut().find(|p| p.details.name == res.proxy_name) {
+                    p.latency_ms = res.latency_ms;
+                    p.latency_test_status = res.status_message;
+                    need_sort = self.proxy_sort_by == ProxySortBy::Latency;
                 }
             }
         }
@@ -591,57 +740,25 @@ impl ClashApp {
 
     fn render_sidebar(&mut self, _ctx: &egui::Context, ui: &mut Ui) {
         ui.heading("Clash 控制面板");
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        ui.label(RichText::new("导航").strong());
-        if ui
-            .selectable_value(
-                &mut self.current_central_view,
-                CentralView::AllProxies,
-                "🚦 所有节点",
-            )
-            .clicked()
-        {}
-        if ui
-            .selectable_value(
-                &mut self.current_central_view,
-                CentralView::ConfigEditor,
-                "📄 配置文件",
-            )
-            .clicked()
-        {}
+        ui.label(RichText::new("导航").strong().size(13.0));
+        ui.add_space(2.0);
+        ui.selectable_value(
+            &mut self.current_central_view,
+            CentralView::AllProxies,
+            "🚦 所有节点",
+        );
+        ui.selectable_value(
+            &mut self.current_central_view,
+            CentralView::ConfigEditor,
+            "📄 配置文件",
+        );
+        ui.add_space(6.0);
         ui.separator();
+        ui.add_space(6.0);
 
-        ui.collapsing("ℹ️ 状态监控", |ui| {
-            let (mode, global, lat) = {
-                let i = self.dynamic_clash_info.read().unwrap();
-                (
-                    i.mode.clone(),
-                    i.current_global_proxy_name.clone(),
-                    i.current_global_proxy_latency.clone(),
-                )
-            };
-
-            ui.horizontal(|ui| {
-                ui.label("模式:");
-                ui.strong(&mode);
-            });
-            if mode.to_lowercase() == "global" {
-                ui.horizontal(|ui| {
-                    ui.label("当前节点:");
-                    ui.colored_label(Color32::LIGHT_BLUE, global.unwrap_or("无".into()));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("延迟:");
-                    ui.strong(&lat);
-                });
-            }
-        });
-
-        ui.separator();
-
-        // --- 修复：借用检查冲突 ---
-        // 先读取数据，释放锁，再渲染可能调用 self 方法的按钮
+        // 状态卡片
         use humansize::{BINARY, format_size};
         let (api_connected, up_speed, down_speed) = {
             let stats = self.stats.read().unwrap();
@@ -652,39 +769,82 @@ impl ClashApp {
             )
         };
 
-        ui.horizontal(|ui| {
-            ui.label(if self.is_running {
-                "🟢 运行中"
-            } else {
-                "🔴 已停止"
+        egui::Frame::NONE
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(RichText::new("状态").strong().size(13.0));
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(if self.is_running {
+                        RichText::new("🟢 运行中").color(Color32::from_rgb(76, 175, 80))
+                    } else {
+                        RichText::new("🔴 已停止").color(Color32::from_rgb(158, 158, 158))
+                    });
+                    ui.label(if api_connected {
+                        RichText::new("🔗 API联通").color(Color32::from_rgb(33, 150, 243))
+                    } else {
+                        RichText::new("⚠️ API断开").color(Color32::from_rgb(255, 152, 0))
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                {
+                    let info = self.dynamic_clash_info.read().unwrap();
+                    ui.horizontal(|ui| {
+                        ui.label("模式:");
+                        ui.strong(&info.mode);
+                    });
+                    if info.mode.to_lowercase() == "global" {
+                        ui.horizontal(|ui| {
+                            ui.label("当前节点:");
+                            ui.colored_label(
+                                Color32::LIGHT_BLUE,
+                                info.current_global_proxy_name.as_deref().unwrap_or("无"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("延迟:");
+                            ui.strong(&info.current_global_proxy_latency);
+                        });
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⬆").color(Color32::from_rgb(76, 175, 80)));
+                    ui.label(format!("{}/s", format_size(up_speed, BINARY)));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("⬇").color(Color32::from_rgb(33, 150, 243)));
+                    ui.label(format!("{}/s", format_size(down_speed, BINARY)));
+                });
             });
-            ui.label(if api_connected {
-                "🔗 API联通"
-            } else {
-                "⚠️ API断开"
-            });
-        });
 
-        ui.label(format!(
-            "⬆️ {}/s  ⬇️ {}/s",
-            format_size(up_speed, BINARY),
-            format_size(down_speed, BINARY)
-        ));
+        ui.add_space(8.0);
 
-        ui.separator();
-
-        // 此时 stats 锁已释放，可以安全调用 mut self 方法
-        if self.is_running {
-            if ui.button("⏹️ 停止 Clash").clicked() {
-                self.stop_clash();
-            }
+        // 启动/停止按钮 - 全宽彩色
+        let (btn_text, btn_color) = if self.is_running {
+            ("⏹️ 停止 Clash", Color32::from_rgb(244, 67, 54))
         } else {
-            if ui.button("▶️ 启动 Clash").clicked() {
+            ("▶️ 启动 Clash", Color32::from_rgb(76, 175, 80))
+        };
+        let btn = egui::Button::new(RichText::new(btn_text).color(Color32::WHITE))
+            .fill(btn_color)
+            .min_size(egui::vec2(ui.available_width(), 32.0));
+        if ui.add(btn).clicked() {
+            if self.is_running {
+                self.stop_clash();
+            } else {
                 self.start_clash();
             }
         }
 
+        ui.add_space(8.0);
         ui.separator();
+
         ui.collapsing("⚙️ 设置", |ui| {
             ui.label("API 端口:");
             if ui
@@ -700,6 +860,29 @@ impl ClashApp {
         });
     }
 
+    fn latency_color(latency_ms: Option<u32>) -> Color32 {
+        match latency_ms {
+            Some(ms) if ms < 100 => Color32::from_rgb(76, 175, 80),
+            Some(ms) if ms < 200 => Color32::from_rgb(139, 195, 74),
+            Some(ms) if ms < 500 => Color32::from_rgb(255, 193, 7),
+            Some(ms) if ms < 1000 => Color32::from_rgb(255, 152, 0),
+            Some(_) => Color32::from_rgb(244, 67, 54),
+            None => Color32::from_rgb(158, 158, 158),
+        }
+    }
+
+    fn proxy_type_color(proxy_type: &str) -> Color32 {
+        match proxy_type.to_lowercase().as_str() {
+            "ss" | "shadowsocks" => Color32::from_rgb(33, 150, 243),
+            "vmess" => Color32::from_rgb(156, 39, 176),
+            "trojan" => Color32::from_rgb(233, 30, 99),
+            "ssr" => Color32::from_rgb(0, 150, 136),
+            "http" | "https" => Color32::from_rgb(121, 85, 72),
+            "vless" => Color32::from_rgb(63, 81, 181),
+            _ => Color32::from_rgb(96, 125, 139),
+        }
+    }
+
     fn render_proxy_list(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading("节点列表");
@@ -710,7 +893,30 @@ impl ClashApp {
             {
                 self.test_all_proxies();
             }
-            ui.label(&self.all_proxies_test_status);
+            if testing {
+                let list = self.all_proxies_for_ui.read().unwrap();
+                let total = list.len();
+                let done = list
+                    .iter()
+                    .filter(|p| {
+                        p.latency_test_status != "待测试..."
+                            && p.latency_test_status != "准备测试..."
+                    })
+                    .count();
+                drop(list);
+                let fraction = if total > 0 {
+                    done as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .text(format!("{}/{}", done, total))
+                        .desired_width(120.0),
+                );
+            } else {
+                ui.label(&self.all_proxies_test_status);
+            }
         });
 
         ui.horizontal(|ui| {
@@ -741,40 +947,109 @@ impl ClashApp {
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, 24.0, proxies.len(), |ui, range| {
-                for entry in &proxies[range] {
-                    ui.horizontal(|ui| {
-                        let is_active = Some(&entry.details.name) == global_name.as_ref();
-                        let name_text = if is_active {
-                            RichText::new(&entry.details.name)
-                                .color(Color32::LIGHT_GREEN)
-                                .strong()
-                        } else {
-                            RichText::new(&entry.details.name)
-                        };
+            .show_rows(ui, 30.0, proxies.len(), |ui, range| {
+                for (i, entry) in proxies[range.clone()].iter().enumerate() {
+                    let row_idx = range.start + i;
+                    let bg = if row_idx % 2 == 0 {
+                        Color32::TRANSPARENT
+                    } else {
+                        Color32::from_rgba_premultiplied(128, 128, 128, 10)
+                    };
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let is_active =
+                                    Some(&entry.details.name) == global_name.as_ref();
+                                let name_text = if is_active {
+                                    RichText::new(&entry.details.name)
+                                        .color(Color32::LIGHT_GREEN)
+                                        .strong()
+                                } else {
+                                    RichText::new(&entry.details.name)
+                                };
+                                ui.label(name_text);
 
-                        ui.label(name_text)
-                            .on_hover_text(format!("Server: {}", entry.details.server));
+                                let type_color =
+                                    Self::proxy_type_color(&entry.details.proxy_type);
+                                ui.label(
+                                    RichText::new(&entry.details.proxy_type)
+                                        .small()
+                                        .color(type_color),
+                                );
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let color = if entry.latency_ms.is_some() {
-                                Color32::GREEN
-                            } else {
-                                Color32::GRAY
-                            };
-                            ui.colored_label(color, &entry.latency_test_status);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}:{}",
+                                        entry.details.server, entry.details.port
+                                    ))
+                                    .small()
+                                    .color(Color32::from_rgb(140, 140, 140)),
+                                );
 
-                            if ui.button("Set").clicked() {
-                                self.set_proxy_global(entry.details.name.clone());
-                            }
+                                ui.with_layout(
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        let color =
+                                            Self::latency_color(entry.latency_ms);
+                                        ui.colored_label(
+                                            color,
+                                            &entry.latency_test_status,
+                                        );
+                                        if ui.button("Set").clicked() {
+                                            self.set_proxy_global(
+                                                entry.details.name.clone(),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
-                    ui.separator();
                 }
             });
     }
 
     fn render_config_editor(&mut self, ui: &mut Ui) {
+        // 订阅导入区域
+        egui::Frame::NONE
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(RichText::new("📥 订阅导入").strong().size(13.0));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.app_state.subscribe_url)
+                            .hint_text("输入订阅链接...")
+                            .desired_width(ui.available_width() - 80.0),
+                    );
+                    let importing = *self.is_importing.lock().unwrap();
+                    if ui
+                        .add_enabled(!importing, egui::Button::new("导入"))
+                        .clicked()
+                    {
+                        self.import_from_url();
+                    }
+                });
+                let sub_status = self.subscribe_status.read().unwrap().clone();
+                if !sub_status.is_empty() {
+                    let color = if sub_status.contains("成功") {
+                        Color32::from_rgb(76, 175, 80)
+                    } else if sub_status.contains("失败") || sub_status.contains("不能为空") {
+                        Color32::from_rgb(244, 67, 54)
+                    } else {
+                        Color32::from_rgb(33, 150, 243)
+                    };
+                    ui.colored_label(color, &sub_status);
+                }
+            });
+
+        ui.add_space(6.0);
+
+        // 文件操作按钮
         ui.horizontal(|ui| {
             if ui.button("🔄 重载").clicked() {
                 self.load_config_from_file();
@@ -782,7 +1057,17 @@ impl ClashApp {
             if ui.button("💾 保存").clicked() {
                 self.save_config_to_file();
             }
-            ui.label(&self.config_editor_status);
+            let status_color =
+                if self.config_editor_status.contains("成功")
+                    || self.config_editor_status.contains("已保存")
+                {
+                    Color32::from_rgb(76, 175, 80)
+                } else if self.config_editor_status.contains("失败") {
+                    Color32::from_rgb(244, 67, 54)
+                } else {
+                    Color32::GRAY
+                };
+            ui.colored_label(status_color, &self.config_editor_status);
         });
 
         ScrollArea::vertical().show(ui, |ui| {
@@ -822,8 +1107,8 @@ impl ClashApp {
 
     fn set_proxy_global(&self, name: String) {
         let port = self.app_state.api_port.clone();
+        let client = self.shared_http_client.clone();
         TOKIO_RUNTIME.spawn(async move {
-            let client = reqwest::Client::new();
             let url = format!("http://127.0.0.1:{}/proxies/GLOBAL", port);
             let mut map = HashMap::new();
             map.insert("name", name);
@@ -841,20 +1126,27 @@ impl App for ClashApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         self.process_latency_results();
+        self.check_import_complete();
 
         egui::SidePanel::left("sidebar")
-            .min_width(200.0)
+            .min_width(220.0)
+            .max_width(280.0)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 self.render_sidebar(ctx, ui);
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.current_central_view {
-            CentralView::AllProxies => self.render_proxy_list(ui),
-            CentralView::ConfigEditor => self.render_config_editor(ui),
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(4.0);
+            match self.current_central_view {
+                CentralView::AllProxies => self.render_proxy_list(ui),
+                CentralView::ConfigEditor => self.render_config_editor(ui),
+            }
         });
 
         let is_testing = *self.is_testing_all_proxies.lock().unwrap();
-        if is_testing {
+        let is_importing = *self.is_importing.lock().unwrap();
+        if is_testing || is_importing {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
