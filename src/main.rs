@@ -217,6 +217,21 @@ fn b64_val(c: u8) -> Result<u8, String> {
     }
 }
 
+fn detect_mihomo_version(clash_path: &str) -> String {
+    Command::new(clash_path)
+        .arg("-v")
+        .output()
+        .ok()
+        .and_then(|out| {
+            let s = String::from_utf8_lossy(&out.stdout);
+            // 输出格式: "Mihomo Meta v1.19.21 ..." 或 "Clash v1.18.0 ..."
+            s.split_whitespace()
+                .find(|w| w.starts_with('v'))
+                .map(|v| v.to_string())
+        })
+        .unwrap_or_else(|| "未知".to_string())
+}
+
 // --- 核心应用逻辑 ---
 
 struct ClashApp {
@@ -245,6 +260,11 @@ struct ClashApp {
 
     subscribe_status: Arc<RwLock<String>>,
     is_importing: Arc<Mutex<bool>>,
+
+    current_mihomo_version: String,
+    latest_mihomo_version: Arc<RwLock<String>>,
+    update_status: Arc<RwLock<String>>,
+    is_updating: Arc<Mutex<bool>>,
 }
 
 impl ClashApp {
@@ -269,6 +289,8 @@ impl ClashApp {
             .build()
             .unwrap();
 
+        let current_mihomo_version = detect_mihomo_version(&app_state.clash_path);
+
         let mut app = Self {
             app_state,
             is_running: false,
@@ -289,6 +311,10 @@ impl ClashApp {
             latency_result_sender: tx,
             subscribe_status: Arc::new(RwLock::new(String::new())),
             is_importing: Arc::new(Mutex::new(false)),
+            current_mihomo_version,
+            latest_mihomo_version: Arc::new(RwLock::new(String::new())),
+            update_status: Arc::new(RwLock::new(String::new())),
+            is_updating: Arc::new(Mutex::new(false)),
         };
 
         app.load_config_from_file();
@@ -876,6 +902,48 @@ impl ClashApp {
             ui.text_edit_singleline(&mut self.app_state.clash_path);
             ui.label("Config 路径:");
             ui.text_edit_singleline(&mut self.app_state.config_path);
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.label(RichText::new("内核更新").strong());
+
+            ui.horizontal(|ui| {
+                ui.label(format!("当前: {}", self.current_mihomo_version));
+                let latest = self.latest_mihomo_version.read().unwrap().clone();
+                if !latest.is_empty() && latest != self.current_mihomo_version {
+                    ui.label(
+                        RichText::new(format!("→ {}", latest))
+                            .color(Color32::from_rgb(255, 193, 7)),
+                    );
+                }
+            });
+
+            let is_updating = *self.is_updating.lock().unwrap();
+            ui.horizontal(|ui| {
+                if is_updating {
+                    ui.disable();
+                }
+                if ui.button("检查更新").clicked() {
+                    self.check_mihomo_update();
+                }
+                let latest = self.latest_mihomo_version.read().unwrap().clone();
+                let has_new = !latest.is_empty() && latest != self.current_mihomo_version;
+                if has_new && ui.button("下载更新").clicked() {
+                    self.download_and_update_mihomo();
+                }
+            });
+
+            let update_status = self.update_status.read().unwrap().clone();
+            if !update_status.is_empty() {
+                let color = if update_status.contains("成功") || update_status.contains("已更新") {
+                    Color32::from_rgb(76, 175, 80)
+                } else if update_status.contains("失败") {
+                    Color32::from_rgb(244, 67, 54)
+                } else {
+                    Color32::from_rgb(33, 150, 243)
+                };
+                ui.label(RichText::new(&update_status).small().color(color));
+            }
         });
     }
 
@@ -1125,6 +1193,175 @@ impl ClashApp {
         self.is_running = false;
     }
 
+    fn check_mihomo_update(&self) {
+        let client = self.shared_http_client.clone();
+        let latest = self.latest_mihomo_version.clone();
+        let status = self.update_status.clone();
+
+        *status.write().unwrap() = "正在检查...".to_string();
+
+        TOKIO_RUNTIME.spawn(async move {
+            let result: Result<String, String> = async {
+                let resp = client
+                    .get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
+                    .header("User-Agent", "clash-client")
+                    .send()
+                    .await
+                    .map_err(|e| format!("请求失败: {}", e))?;
+
+                let json: serde_json::Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析失败: {}", e))?;
+
+                json["tag_name"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| "未找到版本号".to_string())
+            }
+            .await;
+
+            match result {
+                Ok(tag) => {
+                    *latest.write().unwrap() = tag.clone();
+                    *status.write().unwrap() = format!("最新版本: {}", tag);
+                }
+                Err(e) => {
+                    *status.write().unwrap() = format!("检查失败: {}", e);
+                }
+            }
+        });
+    }
+
+    fn download_and_update_mihomo(&mut self) {
+        {
+            let mut updating = self.is_updating.lock().unwrap();
+            if *updating {
+                return;
+            }
+            *updating = true;
+        }
+
+        let version = self.latest_mihomo_version.read().unwrap().clone();
+        if version.is_empty() {
+            *self.update_status.write().unwrap() = "请先检查更新".to_string();
+            *self.is_updating.lock().unwrap() = false;
+            return;
+        }
+
+        // 如果正在运行，先停止
+        self.stop_clash();
+
+        let status = self.update_status.clone();
+        let is_updating = self.is_updating.clone();
+        let clash_path = self.app_state.clash_path.clone();
+
+        // 获取实际二进制路径（解析 PATH 中的 "clash"）
+        let real_clash_path = if clash_path == "clash" || !clash_path.contains('/') {
+            Command::new("which")
+                .arg(&clash_path)
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                })
+                .unwrap_or_else(|| "/usr/local/bin/clash".to_string())
+        } else {
+            clash_path
+        };
+
+        *status.write().unwrap() = "正在下载...".to_string();
+
+        TOKIO_RUNTIME.spawn(async move {
+            let result: Result<(), String> = async {
+                let url = format!(
+                    "https://github.com/MetaCubeX/mihomo/releases/download/{}/mihomo-linux-amd64-v3-{}.gz",
+                    version, version
+                );
+
+                let resp = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(300))
+                    .build()
+                    .unwrap()
+                    .get(&url)
+                    .header("User-Agent", "clash-client")
+                    .send()
+                    .await
+                    .map_err(|e| format!("下载失败: {}", e))?;
+
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}", resp.status()));
+                }
+
+                let gz_bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("读取失败: {}", e))?;
+
+                *status.write().unwrap() = "正在解压...".to_string();
+
+                // gz 解压
+                use flate2::read::GzDecoder;
+                use std::io::Read;
+                let mut decoder = GzDecoder::new(&gz_bytes[..]);
+                let mut bin = Vec::new();
+                decoder
+                    .read_to_end(&mut bin)
+                    .map_err(|e| format!("解压失败: {}", e))?;
+
+                let tmp_path = "/tmp/mihomo_update";
+                fs::write(tmp_path, &bin)
+                    .map_err(|e| format!("写入临时文件失败: {}", e))?;
+
+                // chmod +x
+                Command::new("chmod")
+                    .args(["+x", tmp_path])
+                    .output()
+                    .map_err(|e| format!("chmod 失败: {}", e))?;
+
+                *status.write().unwrap() = "正在安装 (需要授权)...".to_string();
+
+                // pkexec 提权复制
+                let install = Command::new("pkexec")
+                    .args(["cp", tmp_path, &real_clash_path])
+                    .output()
+                    .map_err(|e| format!("安装失败: {}", e))?;
+
+                if !install.status.success() {
+                    let stderr = String::from_utf8_lossy(&install.stderr);
+                    return Err(format!("安装失败: {}", stderr.trim()));
+                }
+
+                // 清理
+                let _ = fs::remove_file(tmp_path);
+
+                Ok(())
+            }
+            .await;
+
+            let msg = match result {
+                Ok(()) => format!("更新成功 ({})", chrono::Local::now().format("%H:%M:%S")),
+                Err(e) => format!("更新失败: {}", e),
+            };
+
+            *status.write().unwrap() = msg;
+            *is_updating.lock().unwrap() = false;
+        });
+    }
+
+    fn check_update_complete(&mut self) {
+        let status = self.update_status.read().unwrap().clone();
+        if status.contains("更新成功") {
+            self.current_mihomo_version = detect_mihomo_version(&self.app_state.clash_path);
+            *self.update_status.write().unwrap() = format!(
+                "已更新到 {} ({})",
+                self.current_mihomo_version,
+                chrono::Local::now().format("%H:%M:%S")
+            );
+        }
+    }
+
     fn set_proxy_global(&self, name: String) {
         let port = self.app_state.api_port.clone();
         let client = self.shared_http_client.clone();
@@ -1147,6 +1384,7 @@ impl App for ClashApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         self.process_latency_results();
         self.check_import_complete();
+        self.check_update_complete();
 
         egui::SidePanel::left("sidebar")
             .min_width(220.0)
@@ -1166,7 +1404,8 @@ impl App for ClashApp {
 
         let is_testing = *self.is_testing_all_proxies.lock().unwrap();
         let is_importing = *self.is_importing.lock().unwrap();
-        if is_testing || is_importing {
+        let is_updating = *self.is_updating.lock().unwrap();
+        if is_testing || is_importing || is_updating {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
