@@ -1325,40 +1325,46 @@ impl ClashApp {
             })
             .collect();
 
-        ui.separator();
+        ui.add_space(4.0);
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, 28.0, filtered.len(), |ui, range| {
-                for entry in &filtered[range.clone()] {
+            .show(ui, |ui| {
+                for entry in &filtered {
                     let is_active = Some(&entry.details.name) == global_name.as_ref();
 
-                    ui.horizontal(|ui| {
-                        let name_color = if is_active { theme::GREEN } else { theme::TEXT_PRIMARY };
-                        ui.label(RichText::new(&entry.details.name).color(name_color).strong());
+                    card_frame()
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let name_color = if is_active { theme::GREEN } else { theme::TEXT_PRIMARY };
+                                ui.label(RichText::new(&entry.details.name).color(name_color).strong());
 
-                        ui.label(
-                            RichText::new(&entry.details.proxy_type)
-                                .small()
-                                .color(proxy_type_color(&entry.details.proxy_type)),
-                        );
+                                ui.label(
+                                    RichText::new(&entry.details.proxy_type)
+                                        .small()
+                                        .color(proxy_type_color(&entry.details.proxy_type)),
+                                );
 
-                        ui.label(
-                            RichText::new(format!("{}:{}", entry.details.server, entry.details.port))
-                                .small()
-                                .color(theme::TEXT_SECONDARY),
-                        );
+                                ui.label(
+                                    RichText::new(format!("{}:{}", entry.details.server, entry.details.port))
+                                        .small()
+                                        .color(theme::TEXT_SECONDARY),
+                                );
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !is_active && ui.small_button("Set").clicked() {
-                                self.set_proxy_global(entry.details.name.clone());
-                            }
-                            ui.label(
-                                RichText::new(&entry.latency_test_status)
-                                    .color(latency_color(entry.latency_ms)),
-                            );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !is_active && ui.small_button("Set").clicked() {
+                                        self.set_proxy_global(entry.details.name.clone());
+                                    }
+                                    ui.label(
+                                        RichText::new(&entry.latency_test_status)
+                                            .color(latency_color(entry.latency_ms)),
+                                    );
+                                });
+                            });
                         });
-                    });
+
+                    ui.add_space(4.0);
                 }
             });
     }
