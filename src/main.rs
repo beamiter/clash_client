@@ -206,6 +206,7 @@ mod models {
         pub latency_test_url: String,
         pub latency_test_timeout_ms: u32,
         pub subscribe_url: String,
+        pub ui_scale: f32,
     }
 
     impl Default for AppState {
@@ -223,6 +224,7 @@ mod models {
                 latency_test_url: "http://www.gstatic.com/generate_204".to_string(),
                 latency_test_timeout_ms: 5000,
                 subscribe_url: String::new(),
+                ui_scale: 1.2,
             }
         }
     }
@@ -367,6 +369,8 @@ impl ClashApp {
         } else {
             AppState::default()
         };
+
+        cc.egui_ctx.set_pixels_per_point(app_state.ui_scale);
 
         let stats = Arc::new(RwLock::new(NetworkStats::default()));
         let dynamic_clash_info = Arc::new(RwLock::new(AppDynamicClashInfo::default()));
@@ -1610,7 +1614,7 @@ impl ClashApp {
             });
     }
 
-    fn render_settings(&mut self, ui: &mut Ui) {
+    fn render_settings(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         ScrollArea::vertical().show(ui, |ui| {
             // 通用设置
             card_frame().show(ui, |ui| {
@@ -1638,6 +1642,15 @@ impl ClashApp {
 
                         ui.label(RichText::new("Config 路径:").color(theme::TEXT_SECONDARY));
                         ui.add(egui::TextEdit::singleline(&mut self.app_state.config_path).desired_width(300.0));
+                        ui.end_row();
+
+                        ui.label(RichText::new("界面缩放:").color(theme::TEXT_SECONDARY));
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Slider::new(&mut self.app_state.ui_scale, 0.8..=2.0).step_by(0.1)).changed() {
+                                ctx.set_pixels_per_point(self.app_state.ui_scale);
+                            }
+                            ui.label(RichText::new(format!("{:.0}%", self.app_state.ui_scale * 100.0)).color(theme::TEXT_SECONDARY));
+                        });
                         ui.end_row();
                     });
             });
@@ -1987,7 +2000,7 @@ impl App for ClashApp {
                 CentralView::Proxies => self.render_proxy_list(ui),
                 CentralView::Connections => self.render_connections(ui),
                 CentralView::Logs => self.render_logs(ui),
-                CentralView::Settings => self.render_settings(ui),
+                CentralView::Settings => self.render_settings(ctx, ui),
             }
         });
 
