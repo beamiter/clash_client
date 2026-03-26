@@ -755,25 +755,8 @@ impl ClashApp {
                     body
                 };
 
-                let mut yaml: serde_yaml::Value = serde_yaml::from_str(&content)
+                serde_yaml::from_str::<serde_yaml::Value>(&content)
                     .map_err(|e| format!("无效的配置格式: {}", e))?;
-
-                if let Some(dns) = yaml.get_mut("dns") {
-                    if let Some(ns) = dns.get_mut("default-nameserver") {
-                        if let Some(arr) = ns.as_sequence_mut() {
-                            arr.retain(|v| {
-                                if let Some(s) = v.as_str() {
-                                    s.parse::<std::net::Ipv4Addr>().is_ok()
-                                } else {
-                                    false
-                                }
-                            });
-                        }
-                    }
-                }
-
-                let content = serde_yaml::to_string(&yaml)
-                    .map_err(|e| format!("序列化配置失败: {}", e))?;
 
                 fs::write(&config_path, &content)
                     .map_err(|e| format!("写入文件失败: {}", e))?;
