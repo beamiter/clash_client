@@ -1321,94 +1321,68 @@ impl ClashApp {
             })
             .collect();
 
-        let card_width = 200.0;
-        let available = ui.available_width();
-        let cols = ((available / (card_width + 8.0)) as usize).max(1);
-
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for row in filtered.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        for entry in row {
-                            let is_active = Some(&entry.details.name) == global_name.as_ref();
-                            let border_color = if is_active {
-                                theme::GREEN
-                            } else {
-                                Color32::TRANSPARENT
-                            };
+            .show_rows(ui, 32.0, filtered.len(), |ui, range| {
+                for (i, entry) in filtered[range.clone()].iter().enumerate() {
+                    let row_idx = range.start + i;
+                    let is_active = Some(&entry.details.name) == global_name.as_ref();
 
-                            egui::Frame::NONE
-                                .fill(theme::CARD_BG)
-                                .corner_radius(8.0)
-                                .stroke(egui::Stroke::new(if is_active { 1.5 } else { 0.0 }, border_color))
-                                .inner_margin(egui::Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(card_width - 28.0);
-                                    ui.set_max_width(card_width - 28.0);
+                    let bg = if is_active {
+                        Color32::from_rgba_premultiplied(76, 175, 80, 20)
+                    } else if row_idx % 2 == 1 {
+                        Color32::from_rgba_premultiplied(255, 255, 255, 6)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
 
-                                    // 节点名称
-                                    let name_color = if is_active {
-                                        theme::GREEN
-                                    } else {
-                                        theme::TEXT_PRIMARY
-                                    };
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                // 节点名称
+                                let name_color = if is_active {
+                                    theme::GREEN
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                };
+                                ui.label(
+                                    RichText::new(&entry.details.name)
+                                        .color(name_color)
+                                        .strong(),
+                                );
+
+                                // 类型标签
+                                ui.label(
+                                    RichText::new(&entry.details.proxy_type)
+                                        .small()
+                                        .color(proxy_type_color(&entry.details.proxy_type)),
+                                );
+
+                                // 服务器地址
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}:{}",
+                                        entry.details.server, entry.details.port
+                                    ))
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+
+                                // 右侧：延迟 + Set
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !is_active && ui.small_button("Set").clicked() {
+                                        self.set_proxy_global(entry.details.name.clone());
+                                    }
+                                    let color = latency_color(entry.latency_ms);
                                     ui.label(
-                                        RichText::new(&entry.details.name)
-                                            .color(name_color)
-                                            .strong(),
+                                        RichText::new(&entry.latency_test_status).color(color),
                                     );
-
-                                    ui.add_space(2.0);
-
-                                    // 类型 + 服务器
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&entry.details.proxy_type)
-                                                .small()
-                                                .color(proxy_type_color(
-                                                    &entry.details.proxy_type,
-                                                )),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}:{}",
-                                                entry.details.server, entry.details.port
-                                            ))
-                                            .small()
-                                            .color(theme::TEXT_SECONDARY),
-                                        );
-                                    });
-
-                                    ui.add_space(4.0);
-
-                                    // 延迟 + Set 按钮
-                                    ui.horizontal(|ui| {
-                                        let color = latency_color(entry.latency_ms);
-                                        ui.label(
-                                            RichText::new(&entry.latency_test_status)
-                                                .color(color),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if !is_active
-                                                    && ui
-                                                        .small_button("Set")
-                                                        .clicked()
-                                                {
-                                                    self.set_proxy_global(
-                                                        entry.details.name.clone(),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    });
                                 });
-                            ui.add_space(4.0);
-                        }
-                    });
-                    ui.add_space(4.0);
+                            });
+                        });
                 }
             });
     }
