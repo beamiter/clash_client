@@ -1,13 +1,53 @@
 use eframe::{App, Frame, egui};
 use egui::{Align, Color32, Layout, RichText, ScrollArea, Ui};
-use std::sync::LazyLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, mpsc};
+
+// --- 主题色常量 ---
+
+mod theme {
+    use egui::Color32;
+
+    pub const GREEN: Color32 = Color32::from_rgb(76, 175, 80);
+    pub const LIGHT_GREEN: Color32 = Color32::from_rgb(139, 195, 74);
+    pub const RED: Color32 = Color32::from_rgb(244, 67, 54);
+    pub const BLUE: Color32 = Color32::from_rgb(33, 150, 243);
+    pub const ORANGE: Color32 = Color32::from_rgb(255, 152, 0);
+    pub const YELLOW: Color32 = Color32::from_rgb(255, 193, 7);
+    pub const GREY: Color32 = Color32::from_rgb(158, 158, 158);
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(230, 230, 230);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(170, 170, 170);
+    pub const CARD_BG: Color32 = Color32::from_rgb(35, 35, 40);
+    pub const NAV_ACTIVE_BG: Color32 = Color32::from_rgb(50, 50, 60);
+    pub const PURPLE: Color32 = Color32::from_rgb(156, 39, 176);
+    pub const PINK: Color32 = Color32::from_rgb(233, 30, 99);
+    pub const TEAL: Color32 = Color32::from_rgb(0, 150, 136);
+    pub const BROWN: Color32 = Color32::from_rgb(121, 85, 72);
+    pub const INDIGO: Color32 = Color32::from_rgb(63, 81, 181);
+    pub const DARK_GREY: Color32 = Color32::from_rgb(96, 125, 139);
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme::CARD_BG)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(12))
+}
+
+fn status_color(text: &str) -> Color32 {
+    if text.contains("成功") || text.contains("已保存") || text.contains("已更新") || text.contains("已导入") {
+        theme::GREEN
+    } else if text.contains("失败") || text.contains("不能为空") {
+        theme::RED
+    } else {
+        theme::BLUE
+    }
+}
 
 // --- 模块划分 ---
 
@@ -28,8 +68,11 @@ mod models {
 
     #[derive(Debug, PartialEq, Clone, Copy)]
     pub enum CentralView {
-        AllProxies,
-        ConfigEditor,
+        Overview,
+        Proxies,
+        Connections,
+        Logs,
+        Settings,
     }
 
     #[derive(Debug, PartialEq, Clone, Copy)]
@@ -112,10 +155,13 @@ mod models {
     pub struct NetworkStats {
         pub upload_speed: u64,
         pub download_speed: u64,
+        pub total_upload: u64,
+        pub total_download: u64,
         pub previous_upload: u64,
         pub previous_download: u64,
         pub last_update: Instant,
         pub api_connected: bool,
+        pub active_connections: usize,
     }
 
     impl Default for NetworkStats {
@@ -123,12 +169,32 @@ mod models {
             Self {
                 upload_speed: 0,
                 download_speed: 0,
+                total_upload: 0,
+                total_download: 0,
                 previous_upload: 0,
                 previous_download: 0,
                 last_update: Instant::now(),
                 api_connected: false,
+                active_connections: 0,
             }
         }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ConnectionInfo {
+        pub host: String,
+        pub network: String,
+        pub rule: String,
+        pub chains: String,
+        pub upload: u64,
+        pub download: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct LogEntry {
+        pub time: String,
+        pub level: String,
+        pub message: String,
     }
 
     #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -179,7 +245,6 @@ fn extract_port_from_controller_string(controller_addr: &str) -> Option<String> 
 }
 
 fn base64_decode(input: &str) -> Result<String, String> {
-    // 处理 URL-safe base64 和标准 base64，补齐 padding
     let input = input.replace('-', "+").replace('_', "/");
     let padded = match input.len() % 4 {
         2 => format!("{}==", input),
@@ -224,12 +289,34 @@ fn detect_mihomo_version(clash_path: &str) -> String {
         .ok()
         .and_then(|out| {
             let s = String::from_utf8_lossy(&out.stdout);
-            // 输出格式: "Mihomo Meta v1.19.21 ..." 或 "Clash v1.18.0 ..."
             s.split_whitespace()
                 .find(|w| w.starts_with('v'))
                 .map(|v| v.to_string())
         })
         .unwrap_or_else(|| "未知".to_string())
+}
+
+fn latency_color(latency_ms: Option<u32>) -> Color32 {
+    match latency_ms {
+        Some(ms) if ms < 100 => theme::GREEN,
+        Some(ms) if ms < 200 => theme::LIGHT_GREEN,
+        Some(ms) if ms < 500 => theme::YELLOW,
+        Some(ms) if ms < 1000 => theme::ORANGE,
+        Some(_) => theme::RED,
+        None => theme::GREY,
+    }
+}
+
+fn proxy_type_color(proxy_type: &str) -> Color32 {
+    match proxy_type.to_lowercase().as_str() {
+        "ss" | "shadowsocks" => theme::BLUE,
+        "vmess" => theme::PURPLE,
+        "trojan" => theme::PINK,
+        "ssr" => theme::TEAL,
+        "http" | "https" => theme::BROWN,
+        "vless" => theme::INDIGO,
+        _ => theme::DARK_GREY,
+    }
 }
 
 // --- 核心应用逻辑 ---
@@ -245,15 +332,17 @@ struct ClashApp {
     stats: Arc<RwLock<NetworkStats>>,
     dynamic_clash_info: Arc<RwLock<AppDynamicClashInfo>>,
     all_proxies_for_ui: Arc<RwLock<Vec<ProxyConfigEntry>>>,
+    connections: Arc<RwLock<Vec<ConnectionInfo>>>,
+    logs: Arc<RwLock<VecDeque<LogEntry>>>,
 
     api_port_for_monitor: Arc<RwLock<String>>,
     shared_http_client: reqwest::Client,
     is_testing_all_proxies: Arc<Mutex<bool>>,
-    _is_testing_latency: Arc<Mutex<bool>>,
 
     all_proxies_test_status: String,
     proxy_sort_by: ProxySortBy,
     current_central_view: CentralView,
+    proxy_search_query: String,
 
     latency_result_receiver: mpsc::Receiver<ProxyLatencyResult>,
     latency_result_sender: mpsc::Sender<ProxyLatencyResult>,
@@ -265,6 +354,8 @@ struct ClashApp {
     latest_mihomo_version: Arc<RwLock<String>>,
     update_status: Arc<RwLock<String>>,
     is_updating: Arc<Mutex<bool>>,
+
+    log_level_filter: String,
 }
 
 impl ClashApp {
@@ -280,6 +371,8 @@ impl ClashApp {
         let stats = Arc::new(RwLock::new(NetworkStats::default()));
         let dynamic_clash_info = Arc::new(RwLock::new(AppDynamicClashInfo::default()));
         let all_proxies_for_ui = Arc::new(RwLock::new(Vec::new()));
+        let connections = Arc::new(RwLock::new(Vec::new()));
+        let logs = Arc::new(RwLock::new(VecDeque::with_capacity(500)));
         let api_port_for_monitor = Arc::new(RwLock::new(app_state.api_port.clone()));
 
         let (tx, rx) = mpsc::channel(100);
@@ -300,13 +393,15 @@ impl ClashApp {
             stats: stats.clone(),
             dynamic_clash_info: dynamic_clash_info.clone(),
             all_proxies_for_ui: all_proxies_for_ui.clone(),
+            connections: connections.clone(),
+            logs: logs.clone(),
             api_port_for_monitor: api_port_for_monitor.clone(),
             shared_http_client,
             is_testing_all_proxies: Arc::new(Mutex::new(false)),
-            _is_testing_latency: Arc::new(Mutex::new(false)),
             all_proxies_test_status: "未开始".to_string(),
             proxy_sort_by: ProxySortBy::Name,
-            current_central_view: CentralView::AllProxies,
+            current_central_view: CentralView::Overview,
+            proxy_search_query: String::new(),
             latency_result_receiver: rx,
             latency_result_sender: tx,
             subscribe_status: Arc::new(RwLock::new(String::new())),
@@ -315,13 +410,16 @@ impl ClashApp {
             latest_mihomo_version: Arc::new(RwLock::new(String::new())),
             update_status: Arc::new(RwLock::new(String::new())),
             is_updating: Arc::new(Mutex::new(false)),
+            log_level_filter: "info".to_string(),
         };
 
         app.load_config_from_file();
 
+        // 后台监控任务：流量 + 连接 + Clash 信息
         let monitor_port = api_port_for_monitor.clone();
         let monitor_stats = stats.clone();
         let monitor_info = dynamic_clash_info.clone();
+        let monitor_conns = connections.clone();
 
         TOKIO_RUNTIME.spawn(async move {
             let client = reqwest::Client::builder()
@@ -341,26 +439,76 @@ impl ClashApp {
 
                 let base_url = format!("http://127.0.0.1:{}", port);
                 tokio::join!(
-                    Self::update_traffic(&client, &base_url, &monitor_stats),
+                    Self::update_traffic(&client, &base_url, &monitor_stats, &monitor_conns),
                     Self::update_clash_info(&client, &base_url, &monitor_info),
                 );
+            }
+        });
+
+        // 后台日志任务
+        let log_port = api_port_for_monitor.clone();
+        let log_buf = logs;
+
+        TOKIO_RUNTIME.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+
+                let port = { log_port.read().unwrap().clone() };
+                if port.is_empty() {
+                    continue;
+                }
+
+                let url = format!("http://127.0.0.1:{}/logs?level=info", port);
+                // 使用短超时轮询而非长连接，简化实现
+                if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(2)).send().await {
+                    if let Ok(text) = resp.text().await {
+                        for line in text.lines() {
+                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
+                                let level = json["type"]
+                                    .as_str()
+                                    .unwrap_or("info")
+                                    .to_string();
+                                let message = json["payload"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !message.is_empty() {
+                                    let mut buf = log_buf.write().unwrap();
+                                    buf.push_back(LogEntry {
+                                        time: chrono::Local::now()
+                                            .format("%H:%M:%S")
+                                            .to_string(),
+                                        level,
+                                        message,
+                                    });
+                                    while buf.len() > 500 {
+                                        buf.pop_front();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         });
 
         app
     }
 
-    // --- 修复：跨平台字体加载 ---
     fn configure_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
         let system_source = font_kit::source::SystemSource::new();
 
-        // 尝试加载的中文字体列表（涵盖 Linux/Windows/macOS）
         let font_families = [
             "Noto Sans CJK SC",
-            "WenQuanYi Micro Hei", // Linux 常见
-            "Microsoft YaHei",     // Windows
-            "PingFang SC",         // macOS
+            "WenQuanYi Micro Hei",
+            "Microsoft YaHei",
+            "PingFang SC",
             "SimHei",
             "Arial Unicode MS",
         ];
@@ -374,12 +522,10 @@ impl ClashApp {
             ) {
                 if let Ok(font) = handle.load() {
                     if let Some(font_data) = font.copy_font_data() {
-                        println!("Loaded system font: {}", font_name);
                         fonts.font_data.insert(
                             "my_font".to_owned(),
                             egui::FontData::from_owned(font_data.to_vec()).into(),
                         );
-                        // 设置为首选字体
                         fonts
                             .families
                             .entry(egui::FontFamily::Proportional)
@@ -390,12 +536,11 @@ impl ClashApp {
                             .entry(egui::FontFamily::Monospace)
                             .or_default()
                             .insert(0, "my_font".to_owned());
-                        break; // 找到一个就退出
+                        break;
                     }
                 }
             }
         }
-        // 如果没找到中文字体，egui 将回退到默认字体（中文可能显示方框），但不会崩溃
         ctx.set_fonts(fonts);
     }
 
@@ -403,22 +548,61 @@ impl ClashApp {
         client: &reqwest::Client,
         base_url: &str,
         stats: &Arc<RwLock<NetworkStats>>,
+        conns: &Arc<RwLock<Vec<ConnectionInfo>>>,
     ) {
         let url = format!("{}/connections", base_url);
         match client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(data) = resp.json::<serde_json::Value>().await {
-                    let mut up = 0;
-                    let mut down = 0;
-                    if let Some(conns) = data["connections"].as_array() {
-                        for c in conns {
-                            up += c["upload"].as_u64().unwrap_or(0);
-                            down += c["download"].as_u64().unwrap_or(0);
+                    let mut up = 0u64;
+                    let mut down = 0u64;
+                    let mut conn_list = Vec::new();
+
+                    if let Some(conn_arr) = data["connections"].as_array() {
+                        for c in conn_arr {
+                            let cu = c["upload"].as_u64().unwrap_or(0);
+                            let cd = c["download"].as_u64().unwrap_or(0);
+                            up += cu;
+                            down += cd;
+
+                            let meta = &c["metadata"];
+                            let host = meta["host"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| meta["destinationIP"].as_str())
+                                .unwrap_or("-")
+                                .to_string();
+                            let network = meta["network"]
+                                .as_str()
+                                .unwrap_or("TCP")
+                                .to_uppercase();
+                            let rule = c["rule"].as_str().unwrap_or("-").to_string();
+                            let chains: Vec<&str> = c["chains"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                                .unwrap_or_default();
+                            let chains_str = if chains.is_empty() {
+                                "DIRECT".to_string()
+                            } else {
+                                chains.join(" > ")
+                            };
+
+                            conn_list.push(ConnectionInfo {
+                                host,
+                                network,
+                                rule,
+                                chains: chains_str,
+                                upload: cu,
+                                download: cd,
+                            });
                         }
                     }
 
                     let mut s = stats.write().unwrap();
                     s.api_connected = true;
+                    s.total_upload = up;
+                    s.total_download = down;
+                    s.active_connections = conn_list.len();
                     let now = Instant::now();
                     let elapsed = now.duration_since(s.last_update).as_secs_f64();
                     if elapsed >= 0.1 {
@@ -430,6 +614,9 @@ impl ClashApp {
                         s.previous_download = down;
                         s.last_update = now;
                     }
+                    drop(s);
+
+                    *conns.write().unwrap() = conn_list;
                 }
             }
             _ => {
@@ -558,7 +745,6 @@ impl ClashApp {
                     .await
                     .map_err(|e| format!("读取响应失败: {}", e))?;
 
-                // 尝试 base64 解码（部分订阅源返回 base64）
                 let content = if let Ok(decoded) = base64_decode(&body.trim()) {
                     if decoded.is_empty() || !decoded.is_ascii() {
                         body
@@ -569,12 +755,9 @@ impl ClashApp {
                     body
                 };
 
-                // 验证是否为有效 YAML
-                let mut yaml: serde_yaml::Value =
-                    serde_yaml::from_str(&content)
-                        .map_err(|e| format!("无效的配置格式: {}", e))?;
+                let mut yaml: serde_yaml::Value = serde_yaml::from_str(&content)
+                    .map_err(|e| format!("无效的配置格式: {}", e))?;
 
-                // 清理 default-nameserver：移除非纯 IPv4 的条目（如 "system"、IPv6 地址）
                 if let Some(dns) = yaml.get_mut("dns") {
                     if let Some(ns) = dns.get_mut("default-nameserver") {
                         if let Some(arr) = ns.as_sequence_mut() {
@@ -592,7 +775,6 @@ impl ClashApp {
                 let content = serde_yaml::to_string(&yaml)
                     .map_err(|e| format!("序列化配置失败: {}", e))?;
 
-                // 写入配置文件
                 fs::write(&config_path, &content)
                     .map_err(|e| format!("写入文件失败: {}", e))?;
 
@@ -616,7 +798,6 @@ impl ClashApp {
     fn check_import_complete(&mut self) {
         let status = self.subscribe_status.read().unwrap().clone();
         if status.contains("导入成功") {
-            // 导入成功后自动重载配置
             *self.subscribe_status.write().unwrap() =
                 format!("已导入并重载 ({})", chrono::Local::now().format("%H:%M:%S"));
             self.load_config_from_file();
@@ -783,231 +964,310 @@ impl ClashApp {
         }
     }
 
+    // ==================== UI 渲染 ====================
+
     fn render_sidebar(&mut self, _ctx: &egui::Context, ui: &mut Ui) {
-        ui.heading("Clash 控制面板");
-        ui.add_space(8.0);
-
-        ui.label(RichText::new("导航").strong().size(13.0));
-        ui.add_space(2.0);
-        ui.selectable_value(
-            &mut self.current_central_view,
-            CentralView::AllProxies,
-            "🚦 所有节点",
-        );
-        ui.selectable_value(
-            &mut self.current_central_view,
-            CentralView::ConfigEditor,
-            "📄 配置文件",
-        );
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // 状态卡片
         use humansize::{BINARY, format_size};
-        let (api_connected, up_speed, down_speed) = {
-            let stats = self.stats.read().unwrap();
-            (
-                stats.api_connected,
-                stats.upload_speed,
-                stats.download_speed,
-            )
-        };
 
-        egui::Frame::NONE
-            .fill(ui.visuals().extreme_bg_color)
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.label(RichText::new("状态").strong().size(13.0));
-                ui.add_space(4.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(if self.is_running {
-                        RichText::new("🟢 运行中").color(Color32::from_rgb(76, 175, 80))
-                    } else {
-                        RichText::new("🔴 已停止").color(Color32::from_rgb(158, 158, 158))
-                    });
-                    ui.label(if api_connected {
-                        RichText::new("🔗 API联通").color(Color32::from_rgb(33, 150, 243))
-                    } else {
-                        RichText::new("⚠️ API断开").color(Color32::from_rgb(255, 152, 0))
-                    });
-                });
-
-                ui.add_space(4.0);
-
-                {
-                    let info = self.dynamic_clash_info.read().unwrap();
-                    ui.horizontal(|ui| {
-                        ui.label("模式:");
-                        ui.strong(&info.mode);
-                    });
-                    if info.mode.to_lowercase() == "global" {
-                        ui.horizontal(|ui| {
-                            ui.label("当前节点:");
-                            ui.colored_label(
-                                Color32::LIGHT_BLUE,
-                                info.current_global_proxy_name.as_deref().unwrap_or("无"),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("延迟:");
-                            ui.strong(&info.current_global_proxy_latency);
-                        });
-                    }
-                }
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("⬆").color(Color32::from_rgb(76, 175, 80)));
-                    ui.label(format!("{}/s", format_size(up_speed, BINARY)));
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("⬇").color(Color32::from_rgb(33, 150, 243)));
-                    ui.label(format!("{}/s", format_size(down_speed, BINARY)));
-                });
-            });
-
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Mihomo").color(theme::TEXT_PRIMARY));
+        });
         ui.add_space(8.0);
 
-        // 启动/停止按钮 - 全宽彩色
-        let (btn_text, btn_color) = if self.is_running {
-            ("⏹️ 停止 Clash", Color32::from_rgb(244, 67, 54))
-        } else {
-            ("▶️ 启动 Clash", Color32::from_rgb(76, 175, 80))
-        };
-        let btn = egui::Button::new(RichText::new(btn_text).color(Color32::WHITE))
-            .fill(btn_color)
-            .min_size(egui::vec2(ui.available_width(), 32.0));
-        if ui.add(btn).clicked() {
-            if self.is_running {
-                self.stop_clash();
+        // 导航项
+        let nav_items = [
+            (CentralView::Overview, "  概览"),
+            (CentralView::Proxies, "  代理"),
+            (CentralView::Connections, "  连接"),
+            (CentralView::Logs, "  日志"),
+            (CentralView::Settings, "  设置"),
+        ];
+
+        for (view, label) in nav_items {
+            let is_active = self.current_central_view == view;
+            let text = if is_active {
+                RichText::new(label).color(Color32::WHITE).strong()
             } else {
-                self.start_clash();
+                RichText::new(label).color(theme::TEXT_SECONDARY)
+            };
+
+            let btn = egui::Button::new(text)
+                .fill(if is_active {
+                    theme::NAV_ACTIVE_BG
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .corner_radius(6.0)
+                .min_size(egui::vec2(ui.available_width(), 28.0));
+
+            if ui.add(btn).clicked() {
+                self.current_central_view = view;
             }
         }
 
-        ui.add_space(8.0);
-        ui.separator();
+        // 底部区域：流量 + 启动/停止
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(4.0);
 
-        ui.collapsing("⚙️ 设置", |ui| {
-            ui.label("API 端口:");
-            if ui
-                .text_edit_singleline(&mut self.app_state.api_port)
-                .changed()
-            {
-                *self.api_port_for_monitor.write().unwrap() = self.app_state.api_port.clone();
+            // 启动/停止按钮
+            let (btn_text, btn_color) = if self.is_running {
+                ("  停止", theme::RED)
+            } else {
+                ("  启动", theme::GREEN)
+            };
+            let btn = egui::Button::new(RichText::new(btn_text).color(Color32::WHITE))
+                .fill(btn_color)
+                .corner_radius(6.0)
+                .min_size(egui::vec2(ui.available_width(), 32.0));
+            if ui.add(btn).clicked() {
+                if self.is_running {
+                    self.stop_clash();
+                } else {
+                    self.start_clash();
+                }
             }
-            ui.label("Clash 路径:");
-            ui.text_edit_singleline(&mut self.app_state.clash_path);
-            ui.label("Config 路径:");
-            ui.text_edit_singleline(&mut self.app_state.config_path);
 
             ui.add_space(4.0);
             ui.separator();
-            ui.label(RichText::new("内核更新").strong());
+            ui.add_space(2.0);
 
-            ui.horizontal(|ui| {
-                ui.label(format!("当前: {}", self.current_mihomo_version));
-                let latest = self.latest_mihomo_version.read().unwrap().clone();
-                if !latest.is_empty() && latest != self.current_mihomo_version {
+            // 流量信息
+            let (api_connected, up_speed, down_speed) = {
+                let stats = self.stats.read().unwrap();
+                (stats.api_connected, stats.upload_speed, stats.download_speed)
+            };
+
+            if api_connected {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⬇").color(theme::BLUE).small());
                     ui.label(
-                        RichText::new(format!("→ {}", latest))
-                            .color(Color32::from_rgb(255, 193, 7)),
+                        RichText::new(format!("{}/s", format_size(down_speed, BINARY)))
+                            .color(theme::TEXT_SECONDARY)
+                            .small(),
+                    );
+                    ui.label(RichText::new("⬆").color(theme::GREEN).small());
+                    ui.label(
+                        RichText::new(format!("{}/s", format_size(up_speed, BINARY)))
+                            .color(theme::TEXT_SECONDARY)
+                            .small(),
+                    );
+                });
+            } else {
+                ui.label(
+                    RichText::new("  未连接").color(theme::GREY).small(),
+                );
+            }
+
+            ui.add_space(2.0);
+
+            // 状态指示
+            ui.horizontal(|ui| {
+                let dot = if self.is_running { "●" } else { "○" };
+                let color = if self.is_running { theme::GREEN } else { theme::GREY };
+                ui.label(RichText::new(dot).color(color).small());
+                let info = self.dynamic_clash_info.read().unwrap();
+                ui.label(
+                    RichText::new(&info.mode).color(theme::TEXT_SECONDARY).small(),
+                );
+            });
+        });
+    }
+
+    fn render_overview(&mut self, ui: &mut Ui) {
+        use humansize::{BINARY, format_size};
+
+        ScrollArea::vertical().show(ui, |ui| {
+            // 顶部状态卡片行
+            ui.horizontal(|ui| {
+                let card_width = (ui.available_width() - 16.0) / 3.0;
+
+                // 状态卡片
+                card_frame()
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_width);
+                        ui.label(RichText::new("运行状态").color(theme::TEXT_SECONDARY).small());
+                        ui.add_space(4.0);
+                        if self.is_running {
+                            ui.label(RichText::new("运行中").color(theme::GREEN).strong().size(16.0));
+                        } else {
+                            ui.label(RichText::new("已停止").color(theme::GREY).strong().size(16.0));
+                        }
+                    });
+
+                ui.add_space(8.0);
+
+                // 模式卡片
+                card_frame()
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_width);
+                        ui.label(RichText::new("代理模式").color(theme::TEXT_SECONDARY).small());
+                        ui.add_space(4.0);
+                        let info = self.dynamic_clash_info.read().unwrap();
+                        ui.label(
+                            RichText::new(&info.mode)
+                                .color(theme::BLUE)
+                                .strong()
+                                .size(16.0),
+                        );
+                    });
+
+                ui.add_space(8.0);
+
+                // 内核版本卡片
+                card_frame()
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_width);
+                        ui.label(RichText::new("内核版本").color(theme::TEXT_SECONDARY).small());
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&self.current_mihomo_version)
+                                .color(theme::TEXT_PRIMARY)
+                                .strong()
+                                .size(16.0),
+                        );
+                    });
+            });
+
+            ui.add_space(8.0);
+
+            // 当前代理卡片
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("当前代理").color(theme::TEXT_SECONDARY).small());
+                ui.add_space(4.0);
+
+                let info = self.dynamic_clash_info.read().unwrap();
+                let proxy_name = info
+                    .current_global_proxy_name
+                    .as_deref()
+                    .unwrap_or("无");
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(proxy_name)
+                            .color(theme::GREEN)
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(format!("延迟: {}", info.current_global_proxy_latency))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // 网络流量卡片
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("网络流量").color(theme::TEXT_SECONDARY).small());
+                ui.add_space(4.0);
+
+                let stats = self.stats.read().unwrap();
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("⬆").color(theme::GREEN));
+                            ui.label(
+                                RichText::new(format!("{}/s", format_size(stats.upload_speed, BINARY)))
+                                    .color(theme::TEXT_PRIMARY)
+                                    .size(15.0),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(format!("总计: {}", format_size(stats.total_upload, BINARY)))
+                                .color(theme::TEXT_SECONDARY)
+                                .small(),
+                        );
+                    });
+
+                    ui.add_space(40.0);
+
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("⬇").color(theme::BLUE));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}/s",
+                                    format_size(stats.download_speed, BINARY)
+                                ))
+                                .color(theme::TEXT_PRIMARY)
+                                .size(15.0),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "总计: {}",
+                                format_size(stats.total_download, BINARY)
+                            ))
+                            .color(theme::TEXT_SECONDARY)
+                            .small(),
+                        );
+                    });
+
+                    ui.add_space(40.0);
+
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("活跃连接").color(theme::TEXT_SECONDARY).small());
+                        ui.label(
+                            RichText::new(format!("{}", stats.active_connections))
+                                .color(theme::TEXT_PRIMARY)
+                                .size(15.0),
+                        );
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // 订阅管理卡片
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("订阅管理").color(theme::TEXT_SECONDARY).small());
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.app_state.subscribe_url)
+                            .hint_text("输入订阅链接...")
+                            .desired_width(ui.available_width() - 70.0),
+                    );
+                    let importing = *self.is_importing.lock().unwrap();
+                    if ui
+                        .add_enabled(!importing, egui::Button::new("导入"))
+                        .clicked()
+                    {
+                        self.import_from_url();
+                    }
+                });
+
+                let sub_status = self.subscribe_status.read().unwrap().clone();
+                if !sub_status.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(&sub_status)
+                            .small()
+                            .color(status_color(&sub_status)),
                     );
                 }
             });
-
-            let is_updating = *self.is_updating.lock().unwrap();
-            ui.horizontal(|ui| {
-                if is_updating {
-                    ui.disable();
-                }
-                if ui.button("检查更新").clicked() {
-                    self.check_mihomo_update();
-                }
-                let latest = self.latest_mihomo_version.read().unwrap().clone();
-                let has_new = !latest.is_empty() && latest != self.current_mihomo_version;
-                if has_new && ui.button("下载更新").clicked() {
-                    self.download_and_update_mihomo();
-                }
-            });
-
-            let update_status = self.update_status.read().unwrap().clone();
-            if !update_status.is_empty() {
-                let color = if update_status.contains("成功") || update_status.contains("已更新") {
-                    Color32::from_rgb(76, 175, 80)
-                } else if update_status.contains("失败") {
-                    Color32::from_rgb(244, 67, 54)
-                } else {
-                    Color32::from_rgb(33, 150, 243)
-                };
-                ui.label(RichText::new(&update_status).small().color(color));
-            }
         });
-    }
-
-    fn latency_color(latency_ms: Option<u32>) -> Color32 {
-        match latency_ms {
-            Some(ms) if ms < 100 => Color32::from_rgb(76, 175, 80),
-            Some(ms) if ms < 200 => Color32::from_rgb(139, 195, 74),
-            Some(ms) if ms < 500 => Color32::from_rgb(255, 193, 7),
-            Some(ms) if ms < 1000 => Color32::from_rgb(255, 152, 0),
-            Some(_) => Color32::from_rgb(244, 67, 54),
-            None => Color32::from_rgb(158, 158, 158),
-        }
-    }
-
-    fn proxy_type_color(proxy_type: &str) -> Color32 {
-        match proxy_type.to_lowercase().as_str() {
-            "ss" | "shadowsocks" => Color32::from_rgb(33, 150, 243),
-            "vmess" => Color32::from_rgb(156, 39, 176),
-            "trojan" => Color32::from_rgb(233, 30, 99),
-            "ssr" => Color32::from_rgb(0, 150, 136),
-            "http" | "https" => Color32::from_rgb(121, 85, 72),
-            "vless" => Color32::from_rgb(63, 81, 181),
-            _ => Color32::from_rgb(96, 125, 139),
-        }
     }
 
     fn render_proxy_list(&mut self, ui: &mut Ui) {
+        // 顶部工具栏
         ui.horizontal(|ui| {
-            ui.heading("节点列表");
-            let testing = *self.is_testing_all_proxies.lock().unwrap();
-            if ui
-                .add_enabled(!testing, egui::Button::new("🧪 测试延迟"))
-                .clicked()
-            {
-                self.test_all_proxies();
-            }
-            if testing {
-                let list = self.all_proxies_for_ui.read().unwrap();
-                let total = list.len();
-                let done = list
-                    .iter()
-                    .filter(|p| {
-                        p.latency_test_status != "待测试..."
-                            && p.latency_test_status != "准备测试..."
-                    })
-                    .count();
-                drop(list);
-                let fraction = if total > 0 {
-                    done as f32 / total as f32
-                } else {
-                    0.0
-                };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .text(format!("{}/{}", done, total))
-                        .desired_width(120.0),
-                );
-            } else {
-                ui.label(&self.all_proxies_test_status);
-            }
-        });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.proxy_search_query)
+                    .hint_text("搜索节点...")
+                    .desired_width(200.0),
+            );
 
-        ui.horizontal(|ui| {
-            ui.label("排序:");
+            ui.add_space(8.0);
+            ui.label(RichText::new("排序:").color(theme::TEXT_SECONDARY));
             if ui
                 .selectable_value(&mut self.proxy_sort_by, ProxySortBy::Name, "名称")
                 .changed()
@@ -1020,10 +1280,46 @@ impl ClashApp {
             {
                 self.sort_proxies_for_ui();
             }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let testing = *self.is_testing_all_proxies.lock().unwrap();
+                if testing {
+                    let list = self.all_proxies_for_ui.read().unwrap();
+                    let total = list.len();
+                    let done = list
+                        .iter()
+                        .filter(|p| {
+                            p.latency_test_status != "待测试..."
+                                && p.latency_test_status != "准备测试..."
+                        })
+                        .count();
+                    drop(list);
+                    let fraction = if total > 0 {
+                        done as f32 / total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .text(format!("{}/{}", done, total))
+                            .desired_width(100.0),
+                    );
+                } else {
+                    if ui.button("测试全部").clicked() {
+                        self.test_all_proxies();
+                    }
+                    ui.label(
+                        RichText::new(&self.all_proxies_test_status)
+                            .small()
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+            });
         });
 
-        ui.separator();
+        ui.add_space(4.0);
 
+        // 节点网格卡片
         let proxies = self.all_proxies_for_ui.read().unwrap();
         let global_name = self
             .dynamic_clash_info
@@ -1032,64 +1328,251 @@ impl ClashApp {
             .current_global_proxy_name
             .clone();
 
+        let search = self.proxy_search_query.to_lowercase();
+        let filtered: Vec<&ProxyConfigEntry> = proxies
+            .iter()
+            .filter(|p| {
+                search.is_empty()
+                    || p.details.name.to_lowercase().contains(&search)
+                    || p.details.server.to_lowercase().contains(&search)
+            })
+            .collect();
+
+        let card_width = 200.0;
+        let available = ui.available_width();
+        let cols = ((available / (card_width + 8.0)) as usize).max(1);
+
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, 30.0, proxies.len(), |ui, range| {
-                for (i, entry) in proxies[range.clone()].iter().enumerate() {
+            .show(ui, |ui| {
+                for row in filtered.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        for entry in row {
+                            let is_active = Some(&entry.details.name) == global_name.as_ref();
+                            let border_color = if is_active {
+                                theme::GREEN
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+
+                            egui::Frame::NONE
+                                .fill(theme::CARD_BG)
+                                .corner_radius(8.0)
+                                .stroke(egui::Stroke::new(if is_active { 1.5 } else { 0.0 }, border_color))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(card_width - 28.0);
+                                    ui.set_max_width(card_width - 28.0);
+
+                                    // 节点名称
+                                    let name_color = if is_active {
+                                        theme::GREEN
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    };
+                                    ui.label(
+                                        RichText::new(&entry.details.name)
+                                            .color(name_color)
+                                            .strong(),
+                                    );
+
+                                    ui.add_space(2.0);
+
+                                    // 类型 + 服务器
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&entry.details.proxy_type)
+                                                .small()
+                                                .color(proxy_type_color(
+                                                    &entry.details.proxy_type,
+                                                )),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}:{}",
+                                                entry.details.server, entry.details.port
+                                            ))
+                                            .small()
+                                            .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+
+                                    ui.add_space(4.0);
+
+                                    // 延迟 + Set 按钮
+                                    ui.horizontal(|ui| {
+                                        let color = latency_color(entry.latency_ms);
+                                        ui.label(
+                                            RichText::new(&entry.latency_test_status)
+                                                .color(color),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if !is_active
+                                                    && ui
+                                                        .small_button("Set")
+                                                        .clicked()
+                                                {
+                                                    self.set_proxy_global(
+                                                        entry.details.name.clone(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn render_connections(&self, ui: &mut Ui) {
+        use humansize::{BINARY, format_size};
+
+        let stats = self.stats.read().unwrap();
+        let conns = self.connections.read().unwrap();
+
+        // 头部统计
+        ui.horizontal(|ui| {
+            card_frame().show(ui, |ui| {
+                ui.label(RichText::new(format!("活跃连接: {}", stats.active_connections))
+                    .color(theme::TEXT_PRIMARY)
+                    .strong());
+            });
+            ui.add_space(8.0);
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⬆").color(theme::GREEN));
+                    ui.label(
+                        RichText::new(format_size(stats.total_upload, BINARY))
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("⬇").color(theme::BLUE));
+                    ui.label(
+                        RichText::new(format_size(stats.total_download, BINARY))
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                });
+            });
+        });
+
+        drop(stats);
+
+        ui.add_space(8.0);
+
+        // 表头
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(w * 0.30, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| ui.label(RichText::new("主机").color(theme::TEXT_SECONDARY).small()),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(w * 0.15, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| ui.label(RichText::new("网络").color(theme::TEXT_SECONDARY).small()),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(w * 0.20, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| ui.label(RichText::new("规则").color(theme::TEXT_SECONDARY).small()),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(w * 0.20, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| ui.label(RichText::new("代理链").color(theme::TEXT_SECONDARY).small()),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(w * 0.15, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| ui.label(RichText::new("流量").color(theme::TEXT_SECONDARY).small()),
+            );
+        });
+
+        ui.separator();
+
+        // 连接列表
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, 22.0, conns.len(), |ui, range| {
+                let w = ui.available_width();
+                for (i, conn) in conns[range.clone()].iter().enumerate() {
                     let row_idx = range.start + i;
                     let bg = if row_idx % 2 == 0 {
                         Color32::TRANSPARENT
                     } else {
-                        Color32::from_rgba_premultiplied(255, 255, 255, 6)
+                        Color32::from_rgba_premultiplied(255, 255, 255, 4)
                     };
                     egui::Frame::NONE
                         .fill(bg)
-                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .inner_margin(egui::Margin::symmetric(0, 1))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let is_active =
-                                    Some(&entry.details.name) == global_name.as_ref();
-                                let name_text = if is_active {
-                                    RichText::new(&entry.details.name)
-                                        .color(Color32::LIGHT_GREEN)
-                                        .strong()
-                                } else {
-                                    RichText::new(&entry.details.name)
-                                        .color(Color32::from_rgb(220, 220, 220))
-                                };
-                                ui.label(name_text);
-
-                                let type_color =
-                                    Self::proxy_type_color(&entry.details.proxy_type);
-                                ui.label(
-                                    RichText::new(&entry.details.proxy_type)
-                                        .small()
-                                        .color(type_color),
-                                );
-
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}:{}",
-                                        entry.details.server, entry.details.port
-                                    ))
-                                    .small()
-                                    .color(Color32::from_rgb(170, 170, 170)),
-                                );
-
-                                ui.with_layout(
-                                    Layout::right_to_left(Align::Center),
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w * 0.30, 20.0),
+                                    Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        let color =
-                                            Self::latency_color(entry.latency_ms);
-                                        ui.colored_label(
-                                            color,
-                                            &entry.latency_test_status,
+                                        ui.label(
+                                            RichText::new(&conn.host)
+                                                .small()
+                                                .color(theme::TEXT_PRIMARY),
                                         );
-                                        if ui.button("Set").clicked() {
-                                            self.set_proxy_global(
-                                                entry.details.name.clone(),
-                                            );
-                                        }
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w * 0.15, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&conn.network)
+                                                .small()
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w * 0.20, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&conn.rule)
+                                                .small()
+                                                .color(theme::YELLOW),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w * 0.20, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&conn.chains)
+                                                .small()
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w * 0.15, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "↑{} ↓{}",
+                                                format_size(conn.upload, BINARY),
+                                                format_size(conn.download, BINARY)
+                                            ))
+                                            .small()
+                                            .color(theme::TEXT_SECONDARY),
+                                        );
                                     },
                                 );
                             });
@@ -1098,75 +1581,227 @@ impl ClashApp {
             });
     }
 
-    fn render_config_editor(&mut self, ui: &mut Ui) {
-        // 订阅导入区域
-        egui::Frame::NONE
-            .fill(ui.visuals().extreme_bg_color)
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.label(RichText::new("📥 订阅导入").strong().size(13.0));
-                ui.add_space(4.0);
+    fn render_logs(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("级别:").color(theme::TEXT_SECONDARY));
+            for level in ["info", "warning", "error", "debug"] {
+                if ui
+                    .selectable_label(self.log_level_filter == level, level)
+                    .clicked()
+                {
+                    self.log_level_filter = level.to_string();
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("清除").clicked() {
+                    self.logs.write().unwrap().clear();
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.separator();
+
+        let logs = self.logs.read().unwrap();
+        let level_priority = |l: &str| match l {
+            "debug" => 0,
+            "info" => 1,
+            "warning" => 2,
+            "error" => 3,
+            _ => 1,
+        };
+        let min_level = level_priority(&self.log_level_filter);
+
+        let filtered: Vec<&LogEntry> = logs
+            .iter()
+            .filter(|e| level_priority(&e.level) >= min_level)
+            .collect();
+
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_rows(ui, 18.0, filtered.len(), |ui, range| {
+                for entry in &filtered[range] {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&entry.time)
+                                .small()
+                                .color(theme::TEXT_SECONDARY)
+                                .font(egui::FontId::monospace(11.0)),
+                        );
+                        let level_color = match entry.level.as_str() {
+                            "error" => theme::RED,
+                            "warning" => theme::ORANGE,
+                            "debug" => theme::GREY,
+                            _ => theme::BLUE,
+                        };
+                        ui.label(
+                            RichText::new(format!("[{}]", entry.level.to_uppercase()))
+                                .small()
+                                .color(level_color)
+                                .font(egui::FontId::monospace(11.0)),
+                        );
+                        ui.label(
+                            RichText::new(&entry.message)
+                                .small()
+                                .color(theme::TEXT_PRIMARY)
+                                .font(egui::FontId::monospace(11.0)),
+                        );
+                    });
+                }
+            });
+    }
+
+    fn render_settings(&mut self, ui: &mut Ui) {
+        ScrollArea::vertical().show(ui, |ui| {
+            // 通用设置
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("通用设置").color(theme::TEXT_PRIMARY).strong());
+                ui.add_space(8.0);
+
+                egui::Grid::new("general_settings")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("API 端口:").color(theme::TEXT_SECONDARY));
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut self.app_state.api_port).desired_width(200.0))
+                            .changed()
+                        {
+                            *self.api_port_for_monitor.write().unwrap() =
+                                self.app_state.api_port.clone();
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Clash 路径:").color(theme::TEXT_SECONDARY));
+                        ui.add(egui::TextEdit::singleline(&mut self.app_state.clash_path).desired_width(300.0));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Config 路径:").color(theme::TEXT_SECONDARY));
+                        ui.add(egui::TextEdit::singleline(&mut self.app_state.config_path).desired_width(300.0));
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(8.0);
+
+            // 延迟测试设置
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("延迟测试").color(theme::TEXT_PRIMARY).strong());
+                ui.add_space(8.0);
+
+                egui::Grid::new("latency_settings")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("测试 URL:").color(theme::TEXT_SECONDARY));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.app_state.latency_test_url)
+                                .desired_width(300.0),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("超时 (ms):").color(theme::TEXT_SECONDARY));
+                        ui.add(
+                            egui::DragValue::new(&mut self.app_state.latency_test_timeout_ms)
+                                .range(1000..=30000)
+                                .speed(100),
+                        );
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(8.0);
+
+            // 内核更新
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("内核更新").color(theme::TEXT_PRIMARY).strong());
+                ui.add_space(8.0);
+
                 ui.horizontal(|ui| {
-                    ui.label("URL:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.app_state.subscribe_url)
-                            .hint_text("输入订阅链接...")
-                            .desired_width(ui.available_width() - 80.0),
+                    ui.label(
+                        RichText::new(format!("当前版本: {}", self.current_mihomo_version))
+                            .color(theme::TEXT_PRIMARY),
                     );
-                    let importing = *self.is_importing.lock().unwrap();
-                    if ui
-                        .add_enabled(!importing, egui::Button::new("导入"))
-                        .clicked()
-                    {
-                        self.import_from_url();
+                    let latest = self.latest_mihomo_version.read().unwrap().clone();
+                    if !latest.is_empty() && latest != self.current_mihomo_version {
+                        ui.label(RichText::new(format!("  →  {}", latest)).color(theme::YELLOW));
                     }
                 });
-                let sub_status = self.subscribe_status.read().unwrap().clone();
-                if !sub_status.is_empty() {
-                    let color = if sub_status.contains("成功") {
-                        Color32::from_rgb(76, 175, 80)
-                    } else if sub_status.contains("失败") || sub_status.contains("不能为空") {
-                        Color32::from_rgb(244, 67, 54)
-                    } else {
-                        Color32::from_rgb(33, 150, 243)
-                    };
-                    ui.colored_label(color, &sub_status);
+
+                ui.add_space(4.0);
+
+                let is_updating = *self.is_updating.lock().unwrap();
+                ui.horizontal(|ui| {
+                    if is_updating {
+                        ui.disable();
+                    }
+                    if ui.button("检查更新").clicked() {
+                        self.check_mihomo_update();
+                    }
+                    let latest = self.latest_mihomo_version.read().unwrap().clone();
+                    let has_new = !latest.is_empty() && latest != self.current_mihomo_version;
+                    if has_new && ui.button("下载更新").clicked() {
+                        self.download_and_update_mihomo();
+                    }
+                });
+
+                let update_status = self.update_status.read().unwrap().clone();
+                if !update_status.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(&update_status)
+                            .small()
+                            .color(status_color(&update_status)),
+                    );
                 }
             });
 
-        ui.add_space(6.0);
+            ui.add_space(8.0);
 
-        // 文件操作按钮
-        ui.horizontal(|ui| {
-            if ui.button("🔄 重载").clicked() {
-                self.load_config_from_file();
-            }
-            if ui.button("💾 保存").clicked() {
-                self.save_config_to_file();
-            }
-            let status_color =
-                if self.config_editor_status.contains("成功")
-                    || self.config_editor_status.contains("已保存")
-                {
-                    Color32::from_rgb(76, 175, 80)
-                } else if self.config_editor_status.contains("失败") {
-                    Color32::from_rgb(244, 67, 54)
-                } else {
-                    Color32::GRAY
-                };
-            ui.colored_label(status_color, &self.config_editor_status);
-        });
+            // 配置编辑器
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("配置编辑器").color(theme::TEXT_PRIMARY).strong());
 
-        ScrollArea::vertical().show(ui, |ui| {
-            ui.add_sized(
-                ui.available_size(),
-                egui::TextEdit::multiline(&mut self.config_content)
-                    .font(egui::TextStyle::Monospace)
-                    .code_editor(),
-            );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let status_color = status_color(&self.config_editor_status);
+                        ui.label(
+                            RichText::new(&self.config_editor_status)
+                                .small()
+                                .color(status_color),
+                        );
+                        if ui.small_button("保存").clicked() {
+                            self.save_config_to_file();
+                        }
+                        if ui.small_button("重载").clicked() {
+                            self.load_config_from_file();
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                ScrollArea::vertical()
+                    .max_height(400.0)
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            egui::vec2(ui.available_width(), 380.0),
+                            egui::TextEdit::multiline(&mut self.config_content)
+                                .font(egui::TextStyle::Monospace)
+                                .code_editor(),
+                        );
+                    });
+            });
         });
     }
+
+    // ==================== 业务逻辑 ====================
 
     fn start_clash(&mut self) {
         if self.is_running {
@@ -1249,14 +1884,12 @@ impl ClashApp {
             return;
         }
 
-        // 如果正在运行，先停止
         self.stop_clash();
 
         let status = self.update_status.clone();
         let is_updating = self.is_updating.clone();
         let clash_path = self.app_state.clash_path.clone();
 
-        // 获取实际二进制路径（解析 PATH 中的 "clash"）
         let real_clash_path = if clash_path == "clash" || !clash_path.contains('/') {
             Command::new("which")
                 .arg(&clash_path)
@@ -1301,7 +1934,6 @@ impl ClashApp {
 
                 *status.write().unwrap() = "正在解压...".to_string();
 
-                // gz 解压
                 use flate2::read::GzDecoder;
                 use std::io::Read;
                 let mut decoder = GzDecoder::new(&gz_bytes[..]);
@@ -1314,7 +1946,6 @@ impl ClashApp {
                 fs::write(tmp_path, &bin)
                     .map_err(|e| format!("写入临时文件失败: {}", e))?;
 
-                // chmod +x
                 Command::new("chmod")
                     .args(["+x", tmp_path])
                     .output()
@@ -1322,7 +1953,6 @@ impl ClashApp {
 
                 *status.write().unwrap() = "正在安装 (需要授权)...".to_string();
 
-                // pkexec 提权复制
                 let install = Command::new("pkexec")
                     .args(["cp", tmp_path, &real_clash_path])
                     .output()
@@ -1333,7 +1963,6 @@ impl ClashApp {
                     return Err(format!("安装失败: {}", stderr.trim()));
                 }
 
-                // 清理
                 let _ = fs::remove_file(tmp_path);
 
                 Ok(())
@@ -1387,18 +2016,21 @@ impl App for ClashApp {
         self.check_update_complete();
 
         egui::SidePanel::left("sidebar")
-            .min_width(220.0)
-            .max_width(280.0)
+            .min_width(160.0)
+            .max_width(180.0)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 self.render_sidebar(ctx, ui);
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(4.0);
             match self.current_central_view {
-                CentralView::AllProxies => self.render_proxy_list(ui),
-                CentralView::ConfigEditor => self.render_config_editor(ui),
+                CentralView::Overview => self.render_overview(ui),
+                CentralView::Proxies => self.render_proxy_list(ui),
+                CentralView::Connections => self.render_connections(ui),
+                CentralView::Logs => self.render_logs(ui),
+                CentralView::Settings => self.render_settings(ui),
             }
         });
 
@@ -1415,13 +2047,12 @@ impl App for ClashApp {
 
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 600.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 650.0]),
         ..Default::default()
     };
 
-    // --- 修复：返回值类型 ---
     eframe::run_native(
-        "Clash 控制面板 Pro",
+        "Mihomo 控制面板",
         options,
         Box::new(|cc| Ok(Box::new(ClashApp::new(cc)))),
     )
